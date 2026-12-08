@@ -614,6 +614,136 @@ class TransactionTest extends TestCase
         $transaction->send($requestOriginal);
     }
 
+    /**
+     * @dataProvider provideRedirectStatusCodes
+     */
+    public function testStreamingRedirectClosesResponseBodyBeforeFollowing($status)
+    {
+        $body = new ThroughStream();
+        $redirect = new Response($status, ['Location' => '/new'], new ReadableBodyStream($body));
+        $finalBody = new ThroughStream();
+        $final = new Response(200, [], new ReadableBodyStream($finalBody));
+        $closedBeforeFollowing = null;
+        $requests = 0;
+
+        $sender = $this->makeSenderMock();
+        $sender->expects($this->exactly(2))->method('send')->willReturnCallback(function () use (&$requests, &$closedBeforeFollowing, $body, $redirect, $final) {
+            if (++$requests === 1) {
+                return resolve($redirect);
+            }
+
+            $closedBeforeFollowing = !$body->isReadable();
+            return resolve($final);
+        });
+
+        $transaction = new Transaction($sender, $this->createMock(LoopInterface::class));
+        $transaction = $transaction->withOptions(['streaming' => true, 'timeout' => -1]);
+        $promise = $transaction->send(new Request('GET', 'http://example.com'));
+
+        $promise->then($this->expectCallableOnceWith($final));
+        $this->assertTrue($closedBeforeFollowing);
+        $this->assertTrue($finalBody->isReadable());
+        $final->getBody()->on('data', $this->expectCallableOnceWith('final'));
+        $finalBody->end('final');
+    }
+
+    public static function provideRedirectStatusCodes()
+    {
+        return [[301], [302], [303], [307], [308], [333]];
+    }
+
+    public function testStreamingRedirectClosesResponseBodyWhenRedirectLimitIsExceeded()
+    {
+        $body = new ThroughStream();
+        $response = new Response(302, ['Location' => '/new'], new ReadableBodyStream($body));
+        $sender = $this->makeSenderMock();
+        $sender->expects($this->once())->method('send')->willReturn(resolve($response));
+
+        $transaction = new Transaction($sender, $this->createMock(LoopInterface::class));
+        $transaction = $transaction->withOptions(['streaming' => true, 'maxRedirects' => 1, 'timeout' => -1]);
+        $promise = $transaction->send(new Request('GET', 'http://example.com'));
+        $exception = null;
+        $promise->then(null, function ($e) use (&$exception) {
+            $exception = $e;
+        });
+
+        $this->assertInstanceOf(\RuntimeException::class, $exception);
+        $this->assertEquals('Maximum number of redirects (1) exceeded', $exception->getMessage());
+        $this->assertFalse($body->isReadable());
+    }
+
+    public function testStreamingRedirectClosesResponseBodyWhenLocationIsInvalid()
+    {
+        $body = new ThroughStream();
+        $response = new Response(302, ['Location' => 'http://'], new ReadableBodyStream($body));
+        $sender = $this->makeSenderMock();
+        $sender->expects($this->once())->method('send')->willReturn(resolve($response));
+
+        $transaction = new Transaction($sender, $this->createMock(LoopInterface::class));
+        $transaction = $transaction->withOptions(['streaming' => true, 'timeout' => -1]);
+        $promise = $transaction->send(new Request('GET', 'http://example.com'));
+        $exception = null;
+        $promise->then(null, function ($e) use (&$exception) {
+            $exception = $e;
+        });
+
+        $this->assertInstanceOf(\InvalidArgumentException::class, $exception);
+        $this->assertFalse($body->isReadable());
+    }
+
+    public function testStreamingRedirectClosesResponseBodyWhenRequestBodyCannotBeReplayed()
+    {
+        $body = new ThroughStream();
+        $response = new Response(307, ['Location' => '/new'], new ReadableBodyStream($body));
+        $sender = $this->makeSenderMock();
+        $sender->expects($this->once())->method('send')->willReturn(resolve($response));
+        $requestBody = new ThroughStream();
+        $request = new Request('POST', 'http://example.com', [], new ReadableBodyStream($requestBody));
+
+        $transaction = new Transaction($sender, $this->createMock(LoopInterface::class));
+        $transaction = $transaction->withOptions(['streaming' => true, 'timeout' => -1]);
+        $promise = $transaction->send($request);
+        $exception = null;
+        $promise->then(null, function ($e) use (&$exception) {
+            $exception = $e;
+        });
+
+        $this->assertInstanceOf(\RuntimeException::class, $exception);
+        $this->assertEquals('Unable to redirect request with streaming body', $exception->getMessage());
+        $this->assertFalse($body->isReadable());
+        $this->assertTrue($requestBody->isReadable());
+        $requestBody->close();
+    }
+
+    /**
+     * @dataProvider provideResponsesNotFollowed
+     */
+    public function testStreamingResponseBodyStaysOpenWhenResponseIsNotFollowed($status, array $headers, $followRedirects)
+    {
+        $body = new ThroughStream();
+        $response = new Response($status, $headers, new ReadableBodyStream($body));
+        $sender = $this->makeSenderMock();
+        $sender->expects($this->once())->method('send')->willReturn(resolve($response));
+
+        $transaction = new Transaction($sender, $this->createMock(LoopInterface::class));
+        $transaction = $transaction->withOptions(['streaming' => true, 'followRedirects' => $followRedirects, 'timeout' => -1]);
+        $promise = $transaction->send(new Request('GET', 'http://example.com'));
+
+        $promise->then($this->expectCallableOnceWith($response));
+        $this->assertTrue($body->isReadable());
+        $response->getBody()->on('data', $this->expectCallableOnceWith('body'));
+        $body->end('body');
+    }
+
+    public static function provideResponsesNotFollowed()
+    {
+        return [
+            [302, ['Location' => '/new'], false],
+            [302, [], true],
+            [200, ['Location' => '/new'], true]
+        ];
+    }
+
     public function testFollowingRedirectWithSpecifiedHeaders()
     {
         $loop = $this->createMock(LoopInterface::class);
