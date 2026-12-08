@@ -261,6 +261,9 @@ class Transaction
      */
     private function onResponseRedirect(ResponseInterface $response, RequestInterface $request, Deferred $deferred, ClientRequestState $state)
     {
+        // The redirect body is not exposed to the caller, so release its connection.
+        $response->getBody()->close();
+
         // resolve location relative to last request URI
         $location = Uri::resolve($request->getUri(), new Uri($response->getHeaderLine('Location')));
 
