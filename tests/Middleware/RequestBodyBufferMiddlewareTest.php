@@ -9,6 +9,7 @@ use React\Http\Io\HttpBodyStream;
 use React\Http\Message\Response;
 use React\Http\Message\ServerRequest;
 use React\Http\Middleware\RequestBodyBufferMiddleware;
+use React\Promise\Deferred;
 use React\Stream\ThroughStream;
 use React\Tests\Http\TestCase;
 use function React\Async\await;
@@ -403,5 +404,54 @@ final class RequestBodyBufferMiddlewareTest extends TestCase
         $this->assertEquals('Cancelled buffering request body', $exception->getMessage());
         $this->assertEquals(0, $exception->getCode());
         $this->assertNull($exception->getPrevious());
+    }
+
+    public function testCancelAfterBufferingForwardsCancellationThroughChainedPromise()
+    {
+        $stream = new ThroughStream();
+        $request = new ServerRequest('POST', 'https://example.com/', [], new HttpBodyStream($stream, 2));
+        $cancelled = false;
+        $response = new Deferred(function () use (&$cancelled) {
+            $cancelled = true;
+            throw new \RuntimeException('Cancelled response');
+        });
+        $buffer = new RequestBodyBufferMiddleware(2);
+        $promise = $buffer($request, function () use ($response) {
+            return $response->promise();
+        })->then(function ($response) {
+            return $response;
+        });
+
+        $stream->end('ok');
+        $promise->cancel();
+
+        $this->assertTrue($cancelled);
+    }
+
+    public function testCancelAfterBufferingDoesNotCancelAnotherResponseSubscriber()
+    {
+        $stream = new ThroughStream();
+        $request = new ServerRequest('POST', 'https://example.com/', [], new HttpBodyStream($stream, 2));
+        $cancelled = false;
+        $response = new Deferred(function () use (&$cancelled) {
+            $cancelled = true;
+            throw new \RuntimeException('Cancelled response');
+        });
+        $otherResponse = null;
+        $response->promise()->then(function ($value) use (&$otherResponse) {
+            $otherResponse = $value;
+        });
+        $buffer = new RequestBodyBufferMiddleware(2);
+        $promise = $buffer($request, function () use ($response) {
+            return $response->promise();
+        });
+
+        $stream->end('ok');
+        $promise->cancel();
+
+        $this->assertFalse($cancelled);
+        $expected = new Response(200);
+        $response->resolve($expected);
+        $this->assertSame($expected, $otherResponse);
     }
 }
