@@ -166,6 +166,27 @@ final class HttpServerTest extends TestCase
         $this->assertSame('foo=bar', (string) $body);
     }
 
+    public function testDisconnectCancelsPendingResponseAfterBufferingRequestBody()
+    {
+        $cancelled = false;
+        $deferred = new Deferred(function () use (&$cancelled) {
+            $cancelled = true;
+            throw new \RuntimeException('Cancelled response');
+        });
+        $body = null;
+        $http = new HttpServer(function (ServerRequestInterface $request) use ($deferred, &$body) {
+            $body = (string) $request->getBody();
+            return $deferred->promise();
+        });
+        $http->listen($this->socket);
+        $this->socket->emit('connection', [$this->connection]);
+        $this->connection->emit('data', ["POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok"]);
+        $this->assertSame('ok', $body);
+        $this->connection->emit('close');
+
+        $this->assertTrue($cancelled);
+    }
+
     public function testPostFileUpload()
     {
         $deferred = new Deferred();
